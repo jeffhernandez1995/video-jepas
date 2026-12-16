@@ -44,6 +44,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -59,6 +60,79 @@ SITES = GRID * GRID
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
 SIZES = ('vit_tiny', 'vit_small', 'vit_base', 'vit_large')
+GUARD_ROWS = ('pooled', 'frame_mean', 'pooled+frame_mean', 'residual+frame_mean', 'xclip', 'clip', 'tube', 'split')
+# Across-clip guards (tier 1, 2026-12-03), every test over the clips of the global batch (n = 256), rows from
+# frames >= guard_first (tier 1: guard_from 'frame2'): 'xclip' token rows, one test per (frame, visible-site
+# slot) with guard_full; 'frame_mean' per-frame means (the Frame guard); 'clip': the mean over the guard frames
+# and visible patches, one test; 'tube': per visible-site slot the mean over the guard frames, one test per
+# slot; 'split': the Frame term plus the per-frame residual tokens (row minus its frame mean) tested per
+# (frame, slot), two terms with equal calibration budgets (gamma_frame, gamma).
+# Design levels added 2026-12-03 (dev, not run). They are set only through overrides and stay out of the
+# default config dict, so configs of earlier runs (and their resume checks) are unchanged:
+#   ema_mode 'ema' (default) | 'off': the targets come from the student's own encoder on the full clip under
+#     no_grad (stop-gradient, no EMA); the teacher copy is kept equal to the student for checkpoints.
+#   pred_weight (default 1.0): multiplies the prediction loss; 0 trains on the guard alone (give --gamma;
+#     calibration needs a prediction gradient).
+#   guard_rows 'xclip': guard_tests (default 16) SIGReg tests per step, each on one random visible row
+#     (frame >= guard_first, any visible site) per clip, so a test never sees two rows of one clip.
+#   next_clip_weight > 0 (with target_shift > 0 and 0 not in horizons): horizons on the student's own clip
+#     plus the next-clip target as an extra predictor branch (horizon 0, teacher on the shifted clip),
+#     weighted next_clip_weight; arm B only.
+#   gate 'none' (default) | 'change' | 'change_unsolved' (change-gated loss, user decision 2026-12-03 "Code
+#     both"): which hidden target tokens count in the prediction loss (the input mask is unchanged). Change
+#     per token c = z[t+h] - z[t] on the teacher's unit-norm features (next-clip branch: the shifted clip's
+#     feature minus the own clip's at the same frame), no gradient; per clip and horizon the top gate_keep
+#     fraction of hidden tokens by ||c||^2 is kept ('change'); 'change_unsolved' also drops kept tokens the
+#     prediction already solves: EMA-MSE ||y - z_t||^2 - ||y - yhat||^2 >= gate_margin ||y - z_t||^2 (yhat the
+#     normalized prediction); EMA-Bins acc_pred - acc_copy >= gate_margin (1 - acc_copy), bin accuracies over
+#     the q_dirs directions of the prediction and of copying z_t's bins. gate_signal 'pixels' ranks by the
+#     mean absolute difference of the two frames' input patches instead (own-clip horizons only).
+#   guard_full True: no row sampling ("do it fully"): 'pooled' and the residual term use every row from
+#     guard_first on; 'xclip' runs one test per (frame >= guard_first, visible-site slot j: the j-th visible
+#     site of each clip), over all clips, so every row is used exactly once.
+#   straight 'on': straightening term (arXiv 2603.12231's pooled variant): per frame >= guard_first the mean of
+#     the student's visible patch tokens -> straight_head (MLP to straight_dim) -> g[t]; term =
+#     mean over clips and t of 1 - cos(g[t+1] - g[t], g[t+2] - g[t+1]), weighted straight_weight (from the
+#     calibration file, scale x prediction gradient over the term's gradient, unless set).
+EXTRA_DEFAULTS = dict(ema_mode='ema', pred_weight=1.0, guard_tests=16, next_clip_weight=0.0,
+                      gate='none', gate_keep=0.10, gate_margin=0.5, gate_signal='teacher',
+                      guard_full=False, straight='off', straight_weight=0.0, straight_dim=128, clip_seeding=False,
+                      lr_schedule='cosine', wsd_epochs=0, wsd_decay_frac=0.2, wsd_min_lr=1e-6)
+#   lr_schedule 'wsd' (tier 2, 2026-12-08): linear warmup over warmup_epochs to lr, constant lr, then a cosine
+#     decay to the absolute wsd_min_lr over the last wsd_decay_frac of wsd_epochs (CleanJepa's lejepa_muon_wsd
+#     shape: progress = (step - decay_start + 1) / decay_steps). Its length wsd_epochs is separate from epochs,
+#     so the teacher momentum keeps the epochs (240-epoch) track. 'cosine': the original schedule over epochs.
+#   clip_seeding True: every clip's random draws come from generators seeded by (seed, epoch, global clip
+#     index): the tube mask (numpy) here, the temporal start and the crop (torch) in the loader
+#     (train_nlp.ClipSeeded). Arms on any site and world size then see identical masks and crops, and a
+#     resume reproduces them exactly. The guard's own row sampling and SIGReg directions are not per clip.
+#   guard_from 'frame2' (tier 1, 2026-12-03): the across-clip guards use frames 2..T-1 for every target.
+
+
+def change_gate(change2, hidden, keep_frac, unsolved=None):
+    """bool [B, f, S]: per clip, the top keep_frac of the hidden tokens by change2 (ties by order), and of
+    those only the unsolved ones when `unsolved` is given. change2 float [B, f, S], hidden bool [B, f, S]."""
+    b = change2.shape[0]
+    score = change2.masked_fill(~hidden, float('-inf')).reshape(b, -1)
+    k = (hidden.reshape(b, -1).sum(1).float() * keep_frac).round().clamp_min(1).long()
+    order = score.argsort(dim=1, descending=True)
+    ranks = torch.empty_like(order).scatter_(1, order, torch.arange(order.shape[1], device=order.device).expand(b, -1))
+    keep = (ranks < k[:, None]).view_as(change2) & hidden
+    return keep & unsolved if unsolved is not None else keep
+
+
+def opt(cfg, key):
+    return cfg.get(key, EXTRA_DEFAULTS[key])
+
+
+def guard_n(rows):
+    """The n that nlp.sigreg multiplies by for these rows ((N, D) or (G, N, D)): rows per test x world."""
+    world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    return rows.shape[-2] * world
+
+
+def combined_next_clip(cfg):
+    return opt(cfg, 'next_clip_weight') > 0
 
 
 def config(size, arm='A', **over):
@@ -83,6 +157,23 @@ def config(size, arm='A', **over):
         q_dirs=32, q_bins=8, q_momentum=0.99, q_seed=0,
         # teacher targets: 'clip' (the 16-frame block-causal clip) or 'frame' (each frame alone, T = 1)
         target_view='clip',
+        # target_shift N > 0: the teacher encodes the clip that starts N model frames after the
+        # student's clip (same video, same crop; the loader reads both), so with horizons [0] the
+        # target at (t, i) is that later clip's feature at (t, i). 0 = the student's own clip.
+        target_shift=0,
+        # frames the guard samples rows from: 'first_target' (burnin + min(horizons), the frames that
+        # are targets) or 'burnin' (every frame from burnin on; for long horizons, whose prediction
+        # gradient reaches only frames [0, T - h))
+        guard_from='first_target',
+        # rows the SIGReg guard tests (2026-12-02). 'pooled': coding_sample rows drawn from every clip,
+        # frame >= guard_first and visible site (the original; a model can pass it with within-clip
+        # variation while clips collapse toward each other). 'frame_mean': per clip and frame the mean
+        # of the visible patch tokens, one test per frame across the global batch, averaged over frames.
+        # 'pooled+frame_mean': both tests on the raw rows, summed. 'residual+frame_mean': the frame-mean
+        # test plus the pooled test on rows minus their own frame mean, so the two tests see the two
+        # orthogonal parts of each row. In the two-term variants gamma weights the first term and
+        # gamma_frame the frame-mean test; with 'frame_mean' alone gamma weights it.
+        guard_rows='pooled', gamma_frame=0.0,
         # teacher
         ema_start=0.996,
         # optimization
@@ -94,6 +185,24 @@ def config(size, arm='A', **over):
     assert c['balance'] == 'site', 'only per-site balancing is implemented'
     assert c['guard'] in ('coding_rate', 'sigreg'), c['guard']
     assert c['target_view'] in ('clip', 'frame'), c['target_view']
+    assert c['guard_from'] in ('first_target', 'burnin', 'frame2'), c['guard_from']
+    assert c['guard_rows'] in GUARD_ROWS, c['guard_rows']
+    assert c['guard_rows'] == 'pooled' or c['guard'] == 'sigreg', 'row variants are SIGReg only'
+    assert c['target_shift'] == 0 or c['target_view'] == 'clip', 'shifted targets are clip targets'
+    assert opt(c, 'ema_mode') in ('ema', 'off'), c['ema_mode']
+    assert opt(c, 'gate') in ('none', 'change', 'change_unsolved'), c['gate']
+    assert opt(c, 'gate_signal') in ('teacher', 'pixels'), c['gate_signal']
+    assert opt(c, 'gate') == 'none' or c['arm'] in ('B', 'Q'), 'change gates: EMA-MSE and EMA-Bins'
+    assert not (opt(c, 'gate_signal') == 'pixels' and c['target_shift']), 'pixel gate: own-clip horizons only'
+    if combined_next_clip(c):
+        assert c['target_shift'] > 0 and 0 not in c['horizons'] and c['arm'] in ('B', 'Q'), \
+            'next_clip_weight: horizons on the own clip plus the shifted clip as horizon 0, arms B and Q'
+    assert opt(c, 'straight') in ('off', 'on'), c['straight']
+    assert opt(c, 'lr_schedule') in ('cosine', 'wsd'), c['lr_schedule']
+    if opt(c, 'lr_schedule') == 'wsd':
+        assert c['warmup_epochs'] < opt(c, 'wsd_epochs') * (1 - opt(c, 'wsd_decay_frac')) and opt(c, 'wsd_epochs') <= c['epochs'], \
+            'wsd: warmup must end before the decay, wsd_epochs within epochs'
+        assert 0 < opt(c, 'wsd_decay_frac') < 1 and 0 <= opt(c, 'wsd_min_lr') < c['lr'], 'wsd: decay fraction, floor'
     return c
 
 
@@ -412,7 +521,8 @@ def sigreg(z, seed, num_proj=1024, knots=17):
     """LeJEPA's sketched isotropic Gaussian regularizer (third_party/LeVJEPA/module.py
     SIGReg): the Epps-Pulley distance between the empirical characteristic function of
     raw rows z (N, D) along num_proj random unit directions and that of N(0, 1), times
-    the global sample count. Unlike the coding rate, it does not saturate when a few
+    the global sample count. z may also be (G, N, D): G independent tests over N rows each
+    (e.g. one per frame across the batch), the distance averaged over tests and directions. Unlike the coding rate, it does not saturate when a few
     directions dominate. Two departures from upstream, both for DDP: the directions come
     from a generator seeded identically on every rank (upstream draws them per rank, so
     its all-reduced ECFs can mix different directions), and the ECF average over ranks
@@ -428,8 +538,8 @@ def sigreg(z, seed, num_proj=1024, knots=17):
         w = torch.full((knots,), 6 / (knots - 1), device=z.device)
         w[[0, -1]] = 3 / (knots - 1)
         xt = (z @ a).unsqueeze(-1) * t                                    # N, P, K
-        ecf = torch.stack((xt.cos().mean(0), xt.sin().mean(0)))           # 2, P, K
-        n = len(z)
+        ecf = torch.stack((xt.cos().mean(-3), xt.sin().mean(-3)))         # 2, [G,] P, K
+        n = z.shape[-2]
         if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
             from torch.distributed.nn.functional import all_reduce as ar
             ecf = ar(ecf) / dist.get_world_size()
@@ -447,7 +557,8 @@ class Student(nn.Module):
         self.encoder = build_encoder(cfg)
         d, heads = self.encoder.embed_dim, self.encoder.num_heads
         self.predictor = Predictor(d, heads, cfg['predictor_trunk'], cfg['predictor_branch'],
-                                   cfg['horizons'], self.encoder._init_weights)
+                                   list(cfg['horizons']) + ([0] if combined_next_clip(cfg) else []),
+                                   self.encoder._init_weights)
         if cfg['arm'] == 'A':
             self.head = NormalizedHead(d, cfg['vocab'])
             self.cluster = nn.Linear(d, cfg['vocab'])
@@ -469,12 +580,100 @@ class Student(nn.Module):
             self.mask_token = nn.Parameter(torch.zeros(1, 1, d))
             nn.init.trunc_normal_(self.mask_token, std=0.02)
             self.mask_rng = np.random.default_rng(0)            # the trainer reseeds it per rank
+        if opt(cfg, 'straight') == 'on':                         # created after every original module: the
+            self.straight_head = nn.Sequential(                  # default path's RNG order is unchanged
+                nn.Linear(d, d), nn.GELU(), nn.Linear(d, opt(cfg, 'straight_dim')))
         import numpy as np
         self.sigreg_rng = np.random.default_rng(12345)          # same on every rank: shared directions
 
     @property
     def first_target(self):
-        return self.cfg['burnin'] + min(self.cfg['horizons'])
+        return self.cfg['burnin'] + (0 if combined_next_clip(self.cfg) else min(self.cfg['horizons']))
+
+    @property
+    def guard_first(self):
+        """First frame the guard samples rows from (cfg['guard_from'])."""
+        g = self.cfg.get('guard_from', 'first_target')
+        return self.cfg['burnin'] if g == 'burnin' else 2 if g == 'frame2' else self.first_target
+
+    def straight_term(self, patches, per_frame):
+        """Straightening (cfg['straight']): 1 - cos of consecutive steps of the pooled per-frame vectors
+        g[t] = straight_head(mean of the visible patch tokens of frame t), frames >= guard_first; logs the
+        cosine, the cosine after subtracting the per-slot mean over this rank's clips, and step / rms."""
+        b, d = patches.shape[0], patches.shape[-1]
+        x = patches[:, self.guard_first * per_frame:].reshape(b, -1, per_frame, d).mean(2)       # B, T', D
+        g = self.straight_head(x.float())
+        v = g[:, 1:] - g[:, :-1]
+        cos = F.cosine_similarity(v[:, :-1], v[:, 1:], dim=-1, eps=1e-6)                      # B, T'-2
+        with torch.no_grad():
+            gc = g - g.mean(0, keepdim=True)
+            vc = gc[:, 1:] - gc[:, :-1]
+            cos_clock = F.cosine_similarity(vc[:, :-1], vc[:, 1:], dim=-1, eps=1e-6).mean()
+            step = v.norm(dim=-1).mean() / g.square().sum(-1).mean().sqrt().clamp_min(1e-6)
+        return (1 - cos).mean(), dict(straight_cos=cos.mean().detach(), straight_cos_clock=cos_clock, straight_step=step)
+
+    @torch.no_grad()
+    def _gate(self, x, z, zz, h, lo, hid, unsolved, parts):
+        """The change gate (cfg['gate']) of horizon h: bool keep [B, f, S] over the hidden tokens hid, and its
+        log entries. z: the own clip's teacher features; zz: the target clip's (z, or z_next for horizon 0)."""
+        cfg = self.cfg
+        t0, t1 = cfg['burnin'], cfg['num_frames'] - h               # source frames [t0, t1)
+        if opt(cfg, 'gate_signal') == 'pixels':
+            d = (x[:, :, lo:] - x[:, :, t0:t1]).abs().mean(1)        # B, f, H, W (normalized input)
+            change2 = F.avg_pool2d(d.float(), 16).flatten(2)       # B, f, S: mean |difference| per patch
+        else:
+            change2 = (zz[:, lo:].float() - z[:, t0:t1].float()).square().sum(-1)
+        keep = change_gate(change2, hid, opt(cfg, 'gate_keep'), unsolved)
+        drop = hid & ~keep
+        parts[f'gate_kept_frac{h}'] = keep.sum() / hid.sum().clamp_min(1)
+        parts[f'gate_change_kept{h}'] = (change2 * keep).sum() / keep.sum().clamp_min(1)
+        parts[f'gate_change_dropped{h}'] = (change2 * drop).sum() / drop.sum().clamp_min(1)
+        return keep
+
+    def guard_terms(self, patches, per_frame):
+        """The guard's terms on encoder patch tokens (B, T * per_frame, D), frames ordered, as
+        {name: (weight, value)}; cfg['guard_rows'] picks the rows (see config). Used by forward and
+        calibrate_gamma alike."""
+        cfg = self.cfg
+        rows = cfg['guard_rows']
+        x = patches[:, self.guard_first * per_frame:]
+        b, d = x.shape[0], x.shape[-1]
+        out = {}
+        if rows in ('clip', 'tube', 'split'):
+            xx = x.reshape(b, -1, per_frame, d)                              # B, T', k, D
+            if rows == 'clip':
+                r = xx.mean((1, 2))                                          # B, D: one test
+                out['sigreg_clip'] = (cfg['gamma'], self.guard_value(r), guard_n(r))
+            elif rows == 'tube':
+                r = xx.mean(1).transpose(0, 1)                               # k, B, D: one test per slot
+                out['sigreg_tube'] = (cfg['gamma'], self.guard_value(r), guard_n(r))
+            else:
+                res = (xx - xx.mean(2, keepdim=True)).reshape(b, -1, d).transpose(0, 1)   # T'k, B, D
+                out['sigreg_split_res'] = (cfg['gamma'], self.guard_value(res), guard_n(res))
+        if rows in ('frame_mean', 'pooled+frame_mean', 'residual+frame_mean', 'split'):
+            fm = x.reshape(b, -1, per_frame, d).mean(2)                    # B, T', D
+            w = cfg['gamma'] if rows == 'frame_mean' else cfg['gamma_frame']
+            out['sigreg_frame'] = (w, self.guard_value(fm.transpose(0, 1)), guard_n(fm.transpose(0, 1)))   # T' tests over B rows
+        if rows == 'xclip':                       # one random visible row per clip per test
+            flat = x.reshape(b, -1, d)
+            if opt(cfg, 'guard_full'):           # every (frame, visible-site slot): one test over all clips
+                rows_g = flat.transpose(0, 1)                                                  # F'k, B, D
+            else:
+                g = opt(cfg, 'guard_tests')
+                pick = torch.randint(0, flat.shape[1], (g, b), device=flat.device)
+                rows_g = flat[torch.arange(b, device=flat.device)[None, :].expand(g, -1), pick]   # G, B, D
+            out['sigreg_xclip'] = (cfg['gamma'], self.guard_value(rows_g), guard_n(rows_g))
+        if rows in ('pooled', 'pooled+frame_mean', 'residual+frame_mean'):
+            if rows == 'residual+frame_mean':
+                x = x.reshape(b, -1, per_frame, d)
+                x = x - x.mean(2, keepdim=True)
+            flat = x.reshape(-1, d)
+            pick = (torch.arange(len(flat), device=flat.device) if opt(cfg, 'guard_full')
+                    else torch.randperm(len(flat), device=flat.device)[:cfg['coding_sample']])
+            name = 'sigreg_residual' if rows == 'residual+frame_mean' else (
+                'sigreg' if cfg['guard'] == 'sigreg' else 'coding_rate')
+            out[name] = (cfg['gamma'], self.guard_value(flat[pick]), guard_n(flat[pick]))
+        return out
 
     def guard_value(self, rows):
         """The guard on sampled patch rows: SIGReg (minimized) or the coding rate (maximized)."""
@@ -484,11 +683,11 @@ class Student(nn.Module):
         return coding_rate(rows, cfg['coding_eps'])
 
     @torch.no_grad()
-    def quantize(self, z):
+    def quantize(self, z, update=True):
         """Q's codes (B, T, S, q_dirs) of teacher features z (B, T, S, D). In training the running
         per-direction mean and variance (global batch, all ranks) move toward this batch's first."""
         proj = z.float() @ self.q_dirs
-        if self.training:
+        if self.training and update:
             flat = proj.reshape(-1, proj.shape[-1])
             s = _all_reduce(torch.cat([flat.sum(0), flat.square().sum(0),
                                        flat.new_full((1,), float(len(flat)))]))
@@ -501,16 +700,23 @@ class Student(nn.Module):
             self.q_seen += 1
         return torch.bucketize((proj - self.q_mean) * self.q_var.rsqrt(), self.q_edges)
 
-    def encode(self, x):
+    def encode(self, x, keys=None):
         """Encoder pass. Returns (encoder tokens with CLS, predictor memory over the full
-        grid, encoder patch tokens, patch tokens per frame, hidden-site mask (B, SITES) or None)."""
+        grid, encoder patch tokens, patch tokens per frame, hidden-site mask (B, SITES) or None).
+        keys (B, 2) [epoch, clip index]: per-clip mask generators (cfg clip_seeding)."""
         cfg = self.cfg
         if cfg['mask_ratio'] <= 0:
             tok = self.encoder(x)
             return tok, tok[:, 1:], tok[:, 1:], SITES, None
         b = x.shape[0]
-        vis = tube_block_masks(b, cfg['mask_ratio'], cfg['mask_block_scale'], cfg['mask_block_aspect'],
-                               self.mask_rng).to(x.device, non_blocking=True)
+        if keys is not None and opt(cfg, 'clip_seeding'):
+            seed = int(getattr(self, 'clip_seed', 0))     # train_nlp sets it from --seed
+            vis = torch.cat([tube_block_masks(1, cfg['mask_ratio'], cfg['mask_block_scale'], cfg['mask_block_aspect'],
+                                              np.random.default_rng([seed, 1009, int(e), int(i)]))
+                             for e, i in keys.tolist()]).to(x.device, non_blocking=True)
+        else:
+            vis = tube_block_masks(b, cfg['mask_ratio'], cfg['mask_block_scale'], cfg['mask_block_aspect'],
+                                   self.mask_rng).to(x.device, non_blocking=True)
         tok, ids = encode_visible(self.encoder, x, vis)
         patches = tok[:, 1:]
         d = patches.shape[-1]
@@ -519,15 +725,20 @@ class Student(nn.Module):
         hidden = torch.ones(b, SITES, dtype=torch.bool, device=x.device).scatter_(1, vis, False)
         return tok, memory, patches, vis.shape[1], hidden
 
-    def forward(self, x, z, targets=None):
-        """x: normalized B,C,T,H,W. z: teacher features B,T,S,D (unit norm, no grad).
+    def forward(self, x, z, targets=None, z_next=None, keys=None):
+        """x: normalized B,C,T,H,W. z: teacher features B,T,S,D (unit norm, no grad); z_next: the shifted
+        clip's teacher features when next_clip_weight > 0 (target of the horizon-0 branch).
         targets: A only, B,T-first_target,S,K codes for frames first_target..T-1."""
         cfg = self.cfg
-        tok, memory, patches, per_frame, hidden = self.encode(x)
-        pred = self.predictor(memory)
+        tok, memory, patches, per_frame, hidden = self.encode(x, keys)
+        guard_only = opt(cfg, 'pred_weight') == 0
+        # guard-only: no predictor, no targets (z may be None); the encoder path, the masked input and the
+        # guard rows are the normal ones. A zero term keeps DDP's reducer from waiting on unused parameters.
+        pred = {} if guard_only else self.predictor(memory)
         first, parts, total, wsum = self.first_target, {}, 0.0, 0.0
-        if cfg['arm'] == 'Q':
+        if cfg['arm'] == 'Q' and not guard_only:
             codes = self.quantize(z)                                # B, T, S, q_dirs
+            codes_next = self.quantize(z_next, update=False) if z_next is not None else None
             with torch.no_grad():
                 c = codes[:, first:].reshape(-1, codes.shape[-1])
                 cnt = torch.zeros(c.shape[1], cfg['q_bins'], device=c.device).scatter_add_(
@@ -554,47 +765,110 @@ class Student(nn.Module):
                 sel = (hidden[:, None, :].expand(b, f, SITES) if hidden is not None
                        else torch.ones(b, f, SITES, dtype=torch.bool, device=src.device))
                 logits = self.head(src[sel]).float().view(-1, cfg['q_bins'])      # rows x dirs, bins
-                tgt = codes[:, lo:][sel].reshape(-1)
-                loss = F.cross_entropy(logits, tgt)
-                parts[f'acc{h}'] = (logits.detach().argmax(-1) == tgt).float().mean()
+                cz = codes_next if (h == 0 and z_next is not None) else codes
+                zz = z_next if (h == 0 and z_next is not None) else z
+                tgt = cz[:, lo:][sel].reshape(-1)
+                if opt(cfg, 'gate') == 'none':
+                    loss = F.cross_entropy(logits, tgt)
+                    parts[f'acc{h}'] = (logits.detach().argmax(-1) == tgt).float().mean()
+                else:
+                    nd = cfg['q_dirs']
+                    row = F.cross_entropy(logits, tgt, reduction='none').view(-1, nd).mean(1)   # per token
+                    unsolved = None
+                    if opt(cfg, 'gate') == 'change_unsolved':
+                        with torch.no_grad():
+                            acc_p = (logits.argmax(-1) == tgt).float().view(-1, nd).mean(1)
+                            acc_c = (codes[:, cfg['burnin']:cfg['num_frames'] - h][sel] == cz[:, lo:][sel]).float().mean(1)
+                            uns = torch.zeros(b, f, SITES, dtype=torch.bool, device=src.device)
+                            uns[sel] = (acc_p - acc_c) < opt(cfg, 'gate_margin') * (1 - acc_c)
+                            unsolved = uns
+                    keep = self._gate(x, z, zz, h, lo, sel, unsolved, parts)
+                    g = keep[sel].float()
+                    loss = (row * g).sum() / g.sum().clamp_min(1)
+                    with torch.no_grad():
+                        parts[f'gate_loss_dropped{h}'] = (row * (1 - g)).sum() / (1 - g).sum().clamp_min(1)
+                        parts[f'acc{h}'] = ((logits.argmax(-1) == tgt).float().view(-1, nd).mean(1) * g).sum() / g.sum().clamp_min(1)
             else:
-                err = (F.normalize(src.float(), dim=-1) - z[:, lo:].float()).square().sum(-1)   # B, f, S
-                if hidden is None:
+                zz = z_next if (h == 0 and z_next is not None) else z
+                yhat = F.normalize(src.float(), dim=-1)
+                err = (yhat - zz[:, lo:].float()).square().sum(-1)   # B, f, S
+                if opt(cfg, 'gate') != 'none':
+                    b, f = err.shape[:2]
+                    hid = (hidden[:, None, :].expand(b, f, SITES) if hidden is not None
+                           else torch.ones(b, f, SITES, dtype=torch.bool, device=err.device))
+                    unsolved = None
+                    if opt(cfg, 'gate') == 'change_unsolved':
+                        with torch.no_grad():
+                            y = zz[:, lo:].float()
+                            e_copy = (y - z[:, cfg['burnin']:cfg['num_frames'] - h].float()).square().sum(-1)
+                            unsolved = (e_copy - err.detach()) < opt(cfg, 'gate_margin') * e_copy
+                    keep = self._gate(x, z, zz, h, lo, hid, unsolved, parts).float()
+                    loss = (err * keep).sum() / keep.sum().clamp_min(1)
+                    with torch.no_grad():
+                        drop = hid.float() - keep
+                        parts[f'gate_loss_dropped{h}'] = (err * drop).sum() / drop.sum().clamp_min(1)
+                elif hidden is None:
                     loss = err.mean()
                 else:
                     w = hidden[:, None, :].float()
                     loss = (err * w).sum() / (w.sum() * err.shape[1])
             w = 1.0 if h == cfg['horizons'][0] else cfg['aux_weight']
+            if h == 0 and z_next is not None and combined_next_clip(cfg):
+                w = opt(cfg, 'next_clip_weight')
             total, wsum = total + w * loss, wsum + w
             parts[f'h{h}'] = loss.detach()
-        loss = total / wsum
-        parts['prediction'] = loss.detach()
+        if guard_only:
+            loss = 0.0 * sum(p.float().sum() for n, p in self.named_parameters()
+                             if not n.startswith(('encoder.', 'straight_head.')))
+        else:
+            loss = total / wsum
+            parts['prediction'] = loss.detach()
+        if not guard_only and opt(cfg, 'pred_weight') != 1.0:
+            loss = opt(cfg, 'pred_weight') * loss     # 0: guard only; the graph (and DDP's reducer) is kept
         if cfg['arm'] == 'A':
             zt = z[:, first:].reshape(-1, z.shape[-1])
             cl = chunked_soft_ce(self.cluster, cfg['cluster_temp'], zt,
                                  targets.reshape(-1, targets.shape[-1]), cfg['ce_rows'])
             loss = loss + cl                     # touches only the prototypes: z and targets are detached
             parts['cluster'] = cl.detach()
-        if cfg['gamma'] > 0:                     # B's guard; also A' (A plus the guard)
-            flat = patches[:, first * per_frame:].reshape(-1, patches.shape[-1])
-            pick = torch.randperm(len(flat), device=flat.device)[:cfg['coding_sample']]
+        if cfg['gamma'] > 0 and cfg['guard_rows'] == 'pooled':   # B's guard; also A' (A plus the guard)
+            flat = patches[:, self.guard_first * per_frame:].reshape(-1, patches.shape[-1])
+            pick = (torch.arange(len(flat), device=flat.device) if opt(cfg, 'guard_full')
+                    else torch.randperm(len(flat), device=flat.device)[:cfg['coding_sample']])
             if cfg['guard'] == 'sigreg':
                 reg = self.guard_value(flat[pick])
                 loss = loss + cfg['gamma'] * reg
                 parts['sigreg'] = reg.detach()
+                parts['sigreg_per_n'] = reg.detach() / guard_n(flat[pick])   # comparable across row counts
                 with torch.no_grad():                    # logged for comparison with the coding-rate runs
                     parts['coding_rate'] = coding_rate(flat[pick].detach(), cfg['coding_eps'])
             else:
                 rate = coding_rate(flat[pick], cfg['coding_eps'])
                 loss = loss - cfg['gamma'] * rate
                 parts['coding_rate'] = rate.detach()
+        elif cfg['gamma'] > 0:                   # SIGReg row variants (guard_terms)
+            for k, (w, v, n) in self.guard_terms(patches, per_frame).items():
+                parts[f'{k}_per_n'] = v.detach() / n
+                loss = loss + w * v
+                parts[k] = v.detach()
+            with torch.no_grad():                        # the pooled test, logged for comparison
+                flat = patches[:, self.guard_first * per_frame:].reshape(-1, patches.shape[-1]).detach()
+                pick = torch.randperm(len(flat), device=flat.device)[:cfg['coding_sample']]
+                if 'sigreg' not in parts:
+                    parts['sigreg'] = sigreg(flat[pick], 0, cfg['sigreg_proj'], cfg['sigreg_knots'])
+                    parts['sigreg_per_n'] = parts['sigreg'] / guard_n(flat[pick])
+                parts['coding_rate'] = coding_rate(flat[pick], cfg['coding_eps'])
+        if opt(cfg, 'straight') == 'on':
+            st, logs = self.straight_term(patches, per_frame)
+            parts.update(logs)
+            loss = loss + opt(cfg, 'straight_weight') * st       # weight 0 (calibration): graph kept for DDP
         # CLS stays in the architecture (identical to the LeVJEPA arm) but not in the
         # objective; the zero term keeps DDP's reducer from waiting on its gradient.
         loss = loss + 0.0 * tok[:, 0].float().sum()
         return loss, parts
 
 
-def calibrate_gamma(student, x, z, targets=None, scale=0.1):
+def calibrate_gamma(student, x, z, targets=None, scale=0.1, z_next=None, keys=None):
     """The guard weight (coding rate or SIGReg, cfg['guard']), as in wave 2: scale x
     ||d prediction / d encoder|| over ||d guard / d encoder||, both unclipped, on one batch
     of an unregularized run. Both gradients are averaged over ranks, as DDP applies them.
@@ -610,14 +884,10 @@ def calibrate_gamma(student, x, z, targets=None, scale=0.1):
     params = list(student.encoder.parameters())
     world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
     with torch.autocast('cuda', dtype=torch.bfloat16):
-        loss, _ = student(x, z, targets)
+        loss, _ = student(x, z, targets, z_next, keys)
     g_pred = torch.autograd.grad(loss, params, allow_unused=True)
     with torch.autocast('cuda', dtype=torch.bfloat16):
-        _, _, patches, per_frame, _ = student.encode(x)
-    flat = patches[:, student.first_target * per_frame:].reshape(-1, patches.shape[-1])
-    pick = torch.randperm(len(flat), device=flat.device)[:cfg['coding_sample']]
-    rate = student.guard_value(flat[pick])
-    g_rate = torch.autograd.grad(rate, params, allow_unused=True)
+        _, _, patches, per_frame, _ = student.encode(x, keys)
 
     def norm(grads, average):
         v = torch.cat([(g if g is not None else torch.zeros_like(p)).float().flatten()
@@ -626,11 +896,76 @@ def calibrate_gamma(student, x, z, targets=None, scale=0.1):
         if average:
             v /= world
         return float(v.norm())
-    dn, rn = norm(g_pred, True), norm(g_rate, True)
+    dn = norm(g_pred, True)
+    extra = {}
+    if opt(cfg, 'straight') == 'on' and not opt(cfg, 'straight_weight'):
+        st, _ = student.straight_term(patches, per_frame)
+        sn = norm(torch.autograd.grad(st, params, allow_unused=True, retain_graph=True), True)
+        assert math.isfinite(sn) and sn > 0, sn
+        extra = dict(straight_weight=scale * dn / sn, straight_grad_norm=sn, straight_term=float(st),
+                     straight_weighting='scale x prediction gradient over the term gradient (own budget)')
+    if cfg['guard_rows'] != 'pooled':
+        # the training rows (Student.guard_terms); each term gets an equal share of the guard budget:
+        # scale / n_terms x ||d prediction|| over its own gradient norm, so neither dominates and the
+        # total guard gradient is at most scale x the prediction gradient, as in the pooled runs
+        assert cfg['gamma_frame'] == 0
+        terms = student.guard_terms(patches, per_frame)
+        names = list(terms)
+        out = dict(guard=cfg['guard'], guard_rows=cfg['guard_rows'], prediction_grad_norm=dn,
+                   prediction_loss=float(loss), scale=scale, grad_average='mean over ranks (fixed 2026-10-19)',
+                   term_weighting='each term scale / n_terms of the prediction gradient')
+        for i, k in enumerate(names):
+            v = terms[k][1]
+            rn = norm(torch.autograd.grad(v, params, allow_unused=True, retain_graph=i < len(names) - 1), True)
+            assert math.isfinite(rn) and rn > 0, (k, rn)
+            out[f'{k}_grad_norm'], out[k] = rn, float(v)
+            out[f'{k}_per_n'], out[f'{k}_n'] = float(v) / terms[k][2], terms[k][2]
+            g = scale / len(names) * dn / rn
+            out['gamma_frame' if k == 'sigreg_frame' and len(names) > 1 else 'gamma'] = g
+        out.setdefault('gamma_frame', 0.0)
+        assert math.isfinite(dn)
+        return out | extra
+    flat = patches[:, student.guard_first * per_frame:].reshape(-1, patches.shape[-1])
+    pick = (torch.arange(len(flat), device=flat.device) if opt(cfg, 'guard_full')
+            else torch.randperm(len(flat), device=flat.device)[:cfg['coding_sample']])
+    rate = student.guard_value(flat[pick])
+    g_rate = torch.autograd.grad(rate, params, allow_unused=True)
+    rn = norm(g_rate, True)
     assert math.isfinite(dn) and math.isfinite(rn) and rn > 0
     return dict(gamma=scale * dn / rn, guard=cfg['guard'], prediction_grad_norm=dn, coding_grad_norm=rn,
                 coding_rate=float(rate), prediction_loss=float(loss), scale=scale,
-                grad_average='mean over ranks (fixed 2026-10-19)')
+                **({'sigreg_per_n': float(rate) / guard_n(flat[pick]), 'sigreg_n': guard_n(flat[pick])}
+                   if cfg['guard'] == 'sigreg' else {}),
+                grad_average='mean over ranks (fixed 2026-10-19)') | extra
+
+
+@torch.no_grad()
+def batch_spread(z):
+    """Where the variation of teacher features z (B, T, S, D; rank-local batch) lives, over the global
+    batch (all ranks): shares of the total variance (mean squared distance to the mean row) that are
+    between clips (spread of the per-clip means) and between positions (spread of the per-(t, s) means
+    over the batch), and the effective ranks of the per-clip means (global B rows) and the per-frame
+    means (global B x T rows). The pooled feature_erank cannot tell clips that collapse onto each other
+    from clips that differ: these can. Collective: every rank must call it at the same step."""
+    z = z.float()
+    b, t, s, d = z.shape
+    world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    sums = _all_reduce(torch.cat([z.sum((0, 1, 2)), z.square().sum().view(1), z.new_full((1,), b)]))
+    nb = sums[-1]
+    mu = sums[:d] / (nb * t * s)
+    total = float(sums[d] / (nb * t * s) - mu.square().sum())
+    pos = _all_reduce(z.sum(0)) / nb                                    # t, S, D
+    fm = z.mean(2)                                                      # B, T, D
+    if world > 1:
+        g = [torch.empty_like(fm) for _ in range(world)]
+        dist.all_gather(g, fm.contiguous())
+        fm = torch.cat(g)
+    cm = fm.mean(1)                                                     # B_global, D
+    clip = float((cm - mu).square().sum(-1).mean())
+    position = float((pos - mu).square().sum(-1).mean())
+    return dict(var_between_clips=clip / total, var_between_positions=position / total,
+                clip_mean_erank=effective_rank(cm, center=True),
+                frame_mean_erank=effective_rank(fm.reshape(-1, d), center=True))
 
 
 @torch.no_grad()
@@ -675,11 +1010,32 @@ def learning_rate(cfg, step, steps_per_epoch):
     peak, low = cfg['lr'], cfg['lr'] * cfg['min_lr_ratio']
     if step < warm:
         return peak * (step + 1) / warm
+    if opt(cfg, 'lr_schedule') == 'wsd':
+        total = opt(cfg, 'wsd_epochs') * steps_per_epoch
+        decay = max(1, round(total * opt(cfg, 'wsd_decay_frac')))
+        start, low = total - decay, opt(cfg, 'wsd_min_lr')
+        if step < start:
+            return peak
+        p = min(1.0, (step - start + 1) / decay)
+        return low + (peak - low) * 0.5 * (1.0 + math.cos(math.pi * p))
     p = min(1.0, (step - warm) / max(1, total - warm))
     return low + (peak - low) * 0.5 * (1.0 + math.cos(math.pi * p))
 
 
-def optimizers(student, cfg):
+def compile_blocks(*modules):
+    """torch.compile each LeVJEPA transformer block in place (nn.Module.compile): the block keeps its
+    parameters and state_dict keys, so checkpoints, the EMA update and DDP are unchanged. Attention calls
+    into _FlexF stay outside the compiled graphs (a graph break), everything else in the block is fused."""
+    n = 0
+    for mod in modules:
+        for m in mod.modules():
+            if isinstance(m, vit.Block):
+                m.compile(dynamic=False)
+                n += 1
+    return n
+
+
+def optimizers(student, cfg, fused=False):
     """Muon on transformer matrices (encoder and predictor blocks), AdamW elsewhere,
     AdamW at half the rate for the prototypes."""
     muon, decay, no_decay, cluster = [], [], [], []
@@ -695,10 +1051,11 @@ def optimizers(student, cfg):
     opts = [torch.optim.Muon(muon, lr=cfg['lr'], weight_decay=cfg['weight_decay'], momentum=0.95,
                              adjust_lr_fn='match_rms_adamw'),
             torch.optim.AdamW([dict(params=decay, weight_decay=cfg['weight_decay']),
-                               dict(params=no_decay, weight_decay=0.0)], lr=cfg['lr'], betas=(0.9, 0.95))]
+                               dict(params=no_decay, weight_decay=0.0)], lr=cfg['lr'], betas=(0.9, 0.95),
+                              fused=fused or None)]
     if cluster:
         opts.append(torch.optim.AdamW(cluster, lr=cfg['lr'] * cfg['cluster_lr_mult'],
-                                      weight_decay=cfg['cluster_wd'], betas=(0.9, 0.95)))
+                                      weight_decay=cfg['cluster_wd'], betas=(0.9, 0.95), fused=fused or None))
     return opts
 
 

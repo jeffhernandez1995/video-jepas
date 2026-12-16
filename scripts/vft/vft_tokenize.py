@@ -13,11 +13,25 @@ Deterministic: the VidTok KL-VAE uses its posterior mean (its default samples), 
 for every split (fp32 vs TF32 ids agree ~90%, inside the ~60% agreement under +-1 gray level noise).
 One process per GPU; output shards are written atomically and skipped if present, so reruns resume.
   CUDA_VISIBLE_DEVICES=r python vft_tokenize.py --split train --rank r --world 8 --out DIR
+
+--ckpt / --size pick another tokenizer (2026-11-30: EPFL-VILAB/videoflextok_d18_d28, trained on Panda-70M,
+256 px input, same VidTok VAE (4x8x8, 17 frames -> 5 latent steps), 256 registers per step and the same
+FSQ codebook): the windows, frame timing and center crop stay the same, only the tokenizer's input size
+changes (the 256-px store's center square is then taken as is, no resampling).
+
+--claim-dir DIR (a directory every participating machine sees, e.g. the shared NFS home) turns the shards
+into a shared work queue: before a shard, a process creates DIR/<shard>.claim with O_EXCL and skips the
+shard if the claim exists. Processes on several machines (each writing to its own --out) can then split one
+pass dynamically; run them all with the same --world/--rank (e.g. 1/0) so they see the same shard list.
+  CUDA_VISIBLE_DEVICES=g python vft_tokenize.py --split train --world 1 --rank 0 --claim-dir ~/xfer/claims --out DIR
+--reverse takes the shards last-first, e.g. to help a forward pass running elsewhere (claims of shards that
+pass has finished can be created by hand); the two meet in the middle.
 """
 import argparse
 import glob
 import json
 import os
+import socket
 import sys
 import time
 from pathlib import Path
@@ -47,7 +61,8 @@ def center_square(frames, size):
 
 
 class TrainEpisodes(torch.utils.data.Dataset):
-    """Every stride-2 frame (phase 0) of one valid episode, center-cropped to 128 px."""
+    """Every stride-2 frame (phase 0) of one valid episode, center-cropped to the tokenizer's size."""
+    size = SIZE                                  # set per instance; spawned workers get it with the pickle
     def __init__(self, positions):
         from data.loader import VJEPAClipDataset
         self.ds = VJEPAClipDataset(STORE, num_frames=16, frame_stride=STRIDE, clips_per_video=1, random_crop=False)
@@ -63,12 +78,13 @@ class TrainEpisodes(torch.utils.data.Dataset):
         look = self.ds._fetch(rows)
         frames = torch.stack([self.ds._decode_frame(look(int(r))) for r in rows])
         starts = np.arange(0, len(rows) - T + 1, STEP)                     # in stride-2 frames
-        return dict(key=p, episode=int(self.ds.valid_eps[p]), frames=center_square(frames, SIZE),
+        return dict(key=p, episode=int(self.ds.valid_eps[p]), frames=center_square(frames, self.size),
                     starts=starts)
 
 
 class ValVideos(torch.utils.data.Dataset):
     """One centered 17-frame window at 7.5 fps from each K400 val mp4."""
+    size = SIZE
     def __init__(self, files):
         self.files = files
 
@@ -92,13 +108,13 @@ class ValVideos(torch.utils.data.Dataset):
         want = (ts[0] + ts[-1]) / 2 + (np.arange(T) - (T - 1) / 2) / 7.5
         idx = np.abs(ts[None] - want[:, None]).argmin(1)
         frames = torch.from_numpy(np.stack([imgs[j] for j in idx])).permute(0, 3, 1, 2)
-        return dict(key=i, file=f, frames=center_square(frames, SIZE), starts=np.array([0]),
+        return dict(key=i, file=f, frames=center_square(frames, self.size), starts=np.array([0]),
                     frame_index=idx, times=ts[idx])
 
 
-def load_model():
+def load_model(ckpt=CKPT):
     from videoflextok.wrappers import VideoFlexTokFromHub
-    model = VideoFlexTokFromHub.from_pretrained(CKPT).eval().cuda()
+    model = VideoFlexTokFromHub.from_pretrained(ckpt).eval().cuda()
     n = 0
     for m in model.modules():
         if type(m).__name__ == 'DiagonalGaussianRegularizer':
@@ -124,6 +140,12 @@ def main():
     p.add_argument('--batch', type=int, default=16)
     p.add_argument('--workers', type=int, default=10)
     p.add_argument('--limit', type=int, default=0, help='first N items of this rank only (smoke test)')
+    p.add_argument('--ckpt', default=CKPT, help='tokenizer checkpoint directory')
+    p.add_argument('--size', type=int, default=SIZE, help="the tokenizer's input size (k600 128, d18_d28 256)")
+    p.add_argument('--reverse', action='store_true',
+                   help='take this rank\'s shards last-first (to meet a forward pass elsewhere in the middle)')
+    p.add_argument('--claim-dir', type=Path, default=None,
+                   help='shared directory of O_EXCL claim files: shards claimed by another process are skipped')
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
 
@@ -138,16 +160,28 @@ def main():
     chunks = [c for c in range(0, n_items, CHUNK) if (c // CHUNK) % a.world == a.rank]
     if a.limit:
         chunks = chunks[:1]
-    model = load_model()
+    if a.reverse:
+        chunks = chunks[::-1]
+    model = load_model(a.ckpt)
     t0, done_windows = time.time(), 0
     for c in chunks:
         path = a.out / f'{a.split}_{c // CHUNK:05d}.npz'
         if path.exists():
             continue
+        if a.claim_dir:
+            a.claim_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(a.claim_dir / f'{path.name}.claim', os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                continue
+            os.write(fd, f'{socket.gethostname()} {os.environ.get("CUDA_VISIBLE_DEVICES", "")} {a.out} '
+                         f'{time.strftime("%F %T")}\n'.encode())
+            os.close(fd)
         sel = np.arange(c, min(c + CHUNK, n_items))
         if a.limit:
             sel = sel[:a.limit]
         ds = make(sel if a.split == 'train' else [items[j] for j in sel])
+        ds.size = a.size
         loader = torch.utils.data.DataLoader(ds, batch_size=None, num_workers=a.workers, prefetch_factor=4,
                                              multiprocessing_context='spawn')
         out = dict(tokens=[], key=[], start=[], episode=[], file=[], frame_index=[], label=[])

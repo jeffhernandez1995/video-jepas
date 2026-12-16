@@ -34,15 +34,20 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--n', type=int, default=4096)
     p.add_argument('--procs', type=int, default=16)
+    p.add_argument('--tokens', type=Path, default=TOKENS, help='token directory (another tokenizer\'s tokens)')
+    p.add_argument('--check-pick', type=Path, help='val_pick_<N>.npy of another token set that must match')
     a = p.parse_args()
+    TOK = a.tokens
     torch.set_num_threads(1)
-    files = sorted(glob.glob(str(TOKENS / 'val' / 'val_*.npz')))
+    files = sorted(glob.glob(str(TOK / 'val' / 'val_*.npz')))
     z = [np.load(f) for f in files if not f.endswith('_errors.json')]
     tok = np.concatenate([d['tokens'] for d in z]); rel = np.concatenate([d['path'] for d in z])
     fi = np.concatenate([d['frame_index'] for d in z])
     print(len(tok), 'val windows from', len(files), 'shards')
     pick = np.sort(np.random.default_rng(0).choice(len(tok), a.n, replace=False))
-    out = np.lib.format.open_memmap(TOKENS / f'val_frames224_{a.n}.tmp.npy', mode='w+', dtype=np.uint8,
+    if a.check_pick:
+        assert np.array_equal(pick, np.load(a.check_pick)), 'held-out windows differ from the other token set'
+    out = np.lib.format.open_memmap(TOK / f'val_frames224_{a.n}.tmp.npy', mode='w+', dtype=np.uint8,
                                     shape=(a.n, 17, 3, 224, 224))
     with Pool(a.procs) as pool:
         for i, f in enumerate(pool.imap(frames, [(rel[j], fi[j]) for j in pick], chunksize=8)):
@@ -50,9 +55,9 @@ def main():
             if i % 512 == 0:
                 print(i, flush=True)
     out.flush(); del out
-    (TOKENS / f'val_frames224_{a.n}.tmp.npy').rename(TOKENS / f'val_frames224_{a.n}.npy')
-    np.save(TOKENS / f'val_tokens_{a.n}.npy', tok[pick])
-    np.save(TOKENS / f'val_pick_{a.n}.npy', pick)
+    (TOK / f'val_frames224_{a.n}.tmp.npy').rename(TOK / f'val_frames224_{a.n}.npy')
+    np.save(TOK / f'val_tokens_{a.n}.npy', tok[pick])
+    np.save(TOK / f'val_pick_{a.n}.npy', pick)
     print('done')
 
 

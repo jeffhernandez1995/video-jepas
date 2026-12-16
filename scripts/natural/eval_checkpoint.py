@@ -395,11 +395,13 @@ def _device(x):
     return x.cuda() if x.numel() * x.element_size() < 0.75 * free else x
 
 
-def fit(make, xtr, ytr, xva, yva, lrs, epochs, batch=1024, wd=0.01, holdout=10000):
+def fit(make, xtr, ytr, xva, yva, lrs, epochs, batch=1024, wd=0.01, holdout=10000, seed=0, extra_lrs=()):
     """Train one probe per LR on the train split minus a fixed held-out slice, pick the LR
-    on that slice, report validation accuracy of the picked probe (val never selects)."""
+    on that slice, report validation accuracy of the picked probe (val never selects).
+    extra_lrs (wide grid, 2026-12-03): also fit these; every lr is fitted on its own from the same seed, so
+    the pick among `lrs` is exactly the narrow-grid result; returns (narrow pick, pick over lrs + extra_lrs)."""
     holdout = min(holdout, len(xtr) // 10)
-    g = torch.Generator().manual_seed(0)
+    g = torch.Generator().manual_seed(seed)
     perm = torch.randperm(len(xtr), generator=g)
     sel, fit_idx = perm[:holdout], perm[holdout:]
     xsel, ysel = xtr[sel], ytr[sel]
@@ -416,8 +418,9 @@ def fit(make, xtr, ytr, xva, yva, lrs, epochs, batch=1024, wd=0.01, holdout=1000
         return correct / len(x)
 
     best = dict(select_acc=-1.)
-    for lr in lrs:
-        torch.manual_seed(0)
+    fitted = []
+    for lr in tuple(lrs) + tuple(extra_lrs):
+        torch.manual_seed(seed)
         head = make().cuda()
         opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=wd)
         steps = epochs * ((n + batch - 1) // batch); step = 0
@@ -433,25 +436,44 @@ def fit(make, xtr, ytr, xva, yva, lrs, epochs, batch=1024, wd=0.01, holdout=1000
                 opt.zero_grad(set_to_none=True); loss.backward(); opt.step(); step += 1
         head.eval()
         select_acc = accuracy(head, xsel, ysel)
-        if select_acc > best['select_acc']:
+        if lr in lrs and select_acc > best['select_acc']:
             best = dict(select_acc=select_acc, acc=accuracy(head, xva, yva), lr=lr, train_loss=float(loss), head=head)
+        if extra_lrs:
+            fitted.append((lr, select_acc, float(loss), head))
+    if extra_lrs:
+        wide = dict(select_acc=-1.)
+        for lr, sa, tl, head in fitted:
+            if sa > wide['select_acc']:
+                wide = dict(select_acc=sa, lr=lr, train_loss=tl, head=head)
+        wide['acc'] = best['acc'] if wide['lr'] == best['lr'] else accuracy(wide['head'], xva, yva)
+        wide['select_acc_per_lr'] = {f'{lr:g}': sa for lr, sa, _, _ in fitted}
+        del fitted
     del x_all, y_all
     torch.cuda.empty_cache()
-    return best
+    return (best, wide) if extra_lrs else best
 
 
-def probes(tr, va, classes, epochs):
-    """-> (scores per probe, {probe: (head, feature key, mean, std)} for scoring other sets)."""
+WIDE_EXTRA = dict(linear=(1e-1, 3e-2, 3e-3), attentive=(3e-3,))   # wide grid: linear 1e-3..1e-1, attentive 3e-4..3e-3
+
+
+def probes(tr, va, classes, epochs, seed=0, wide=None):
+    """-> (scores per probe, {probe: (head, feature key, mean, std)} for scoring other sets). With a dict
+    `wide`, the wide-grid picks (same fits plus WIDE_EXTRA) are put there; the narrow results are unchanged."""
     d = tr['cls'].shape[-1]; res, heads = {}, {}
     for key in ('mean', 'cls'):
         mu, sd = tr[key].mean(0), tr[key].std(0).clamp_min(1e-6)
         r = fit(lambda: nn.Linear(d, classes), (tr[key] - mu) / sd, tr['y'],
-                (va[key] - mu) / sd, va['y'], lrs=(1e-2, 1e-3), epochs=epochs, wd=0.)
+                (va[key] - mu) / sd, va['y'], lrs=(1e-2, 1e-3), epochs=epochs, wd=0., seed=seed,
+                extra_lrs=WIDE_EXTRA['linear'] if wide is not None else ())
+        if wide is not None:
+            r, w = r; w.pop('head'); wide[f'linear_{key}'] = w
         heads[f'linear_{key}'] = (r.pop('head'), key, mu, sd); res[f'linear_{key}'] = r
     side, frames = (4, 8) if tr['video'] else (7, 1)
     for name, conv in (('attentive', None), ('conv_attentive', lambda: GridConv(d, side, frames))):
         r = fit(lambda: Attentive(d, classes, conv() if conv else None), tr['grid'], tr['y'], va['grid'], va['y'],
-                lrs=(1e-3, 3e-4), epochs=epochs)
+                lrs=(1e-3, 3e-4), epochs=epochs, seed=seed, extra_lrs=WIDE_EXTRA['attentive'] if wide is not None else ())
+        if wide is not None:
+            r, w = r; w.pop('head'); wide[name] = w
         heads[name] = (r.pop('head'), 'grid', None, None); res[name] = r
     return res, heads
 
@@ -487,6 +509,11 @@ def main():
     p.add_argument('--full', action='store_true', default=True,
                    help='kept for old callers: probes are always fitted on the complete training sets')
     p.add_argument('--datasets', nargs='*', default=None, help='subset of k400 in1k ssv2 (default: all with caches)')
+    p.add_argument('--wide-grid', action='store_true', help='also fit the wide lr grid (WIDE_EXTRA) on the same '
+                   'extraction and report its picks as scores_wide / details_wide; scores/details stay the narrow grid')
+    p.add_argument('--probe-seeds', type=int, nargs='*', default=[0], help='refit the probes once per seed on the same '
+                   'extracted features (selection split, head init and batch order); 0 = the protocol default. With '
+                   'more than one seed, scores/details hold the first and seed_scores all of them')
     a = p.parse_args()
     a.full = True                      # full datasets only: the per-class subset protocol is retired
     a.out.mkdir(parents=True, exist_ok=True)
@@ -506,7 +533,25 @@ def main():
         tr = extract(enc, f'{ds}_train_full' if a.full else f'{ds}_train', a.batch, a.workers, a.limit)
         va = extract(enc, f'{ds}_val', a.batch, a.workers, a.limit)
         result['seconds'][f'{ds}_extract'] = time.time() - t0; t0 = time.time()
-        fitted, heads = probes(tr, va, classes, a.probe_epochs)
+        wide = {} if a.wide_grid else None
+        fitted, heads = probes(tr, va, classes, a.probe_epochs, seed=a.probe_seeds[0], wide=wide)
+        if wide is not None:
+            for k, v in wide.items():
+                result.setdefault('scores_wide', {})[f'{ds}/{k}'] = round(100 * v['acc'], 2)
+                result.setdefault('details_wide', {})[f'{ds}/{k}'] = v
+        for sd in a.probe_seeds[1:]:
+            wmore = {} if a.wide_grid else None
+            more, _ = probes(tr, va, classes, a.probe_epochs, seed=sd, wide=wmore)
+            if wmore is not None:
+                result.setdefault('seed_scores_wide', {}).setdefault(str(sd), {}).update(
+                    {f'{ds}/{k}': round(100 * v['acc'], 2) for k, v in wmore.items()})
+            result.setdefault('seed_scores', {}).setdefault(str(sd), {}).update(
+                {f'{ds}/{k}': round(100 * v['acc'], 2) for k, v in more.items()})
+            result.setdefault('seed_details', {}).setdefault(str(sd), {}).update(
+                {f'{ds}/{k}': {kk: vv for kk, vv in v.items() if kk != 'head'} for k, v in more.items()})
+        if len(a.probe_seeds) > 1:
+            result.setdefault('seed_scores', {})[str(a.probe_seeds[0])] = result['seed_scores'].get(str(a.probe_seeds[0]), {}) | {
+                f'{ds}/{k}': round(100 * v['acc'], 2) for k, v in fitted.items()}
         result['seconds'][f'{ds}_probes'] = time.time() - t0
         for k, v in fitted.items():
             result['scores'][f'{ds}/{k}'] = round(100 * v['acc'], 2); result['details'][f'{ds}/{k}'] = v
@@ -530,6 +575,8 @@ def main():
     tag = f'e{a.epoch:03d}' + ('_full' if a.full else '') + (f'_{info["weights"]}' if a.family == 'nlp' else '')
     if a.datasets:                     # one dataset per process (e.g. one GPU each): keep the files apart
         tag += '_' + '-'.join(a.datasets)
+    if a.probe_seeds != [0]:
+        tag += '_seeds' + '-'.join(map(str, a.probe_seeds))
     result['tag'] = tag
     (a.out / f'{tag}.json').write_text(json.dumps(result, indent=2) + '\n')
     if not a.no_wandb:

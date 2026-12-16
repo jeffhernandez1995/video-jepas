@@ -187,9 +187,9 @@ def token_stats(logits, target, loss_kind):
     return ce, id_ok.float(), (pdg == dg).float().mean(-1)
 
 
-def load_tokens(split, K):
-    files = sorted(glob.glob(str(TOKENS / split / f'{split}_*.npz')))
-    assert files, f'no {split} token shards under {TOKENS}'
+def load_tokens(split, K, tokens=TOKENS):
+    files = sorted(glob.glob(str(Path(tokens) / split / f'{split}_*.npz')))
+    assert files, f'no {split} token shards under {tokens}'
     out = dict(tokens=[], key=[], start_row=[])
     for f in files:
         z = np.load(f)
@@ -291,6 +291,8 @@ def main():
     p.add_argument('--val-windows', type=int, default=4096)
     p.add_argument('--smoke-steps', type=int, default=0)
     p.add_argument('--no-wandb', action='store_true')
+    p.add_argument('--tokens', type=Path, default=TOKENS, help='token directory (vft_tokenize.py output)')
+    p.add_argument('--tokenizer', default='EPFL-VILAB/videoflextok_d18_d18_k600', help='recorded in the config')
     a = p.parse_args()
 
     dist.init_process_group('nccl')
@@ -298,12 +300,12 @@ def main():
     local = int(os.environ.get('LOCAL_RANK', 0))
     torch.cuda.set_device(local)
     main_rank = rank == 0
-    cfg = config(a.arm, loss=a.loss, K=a.K, global_batch=a.batch)
+    cfg = config(a.arm, loss=a.loss, K=a.K, global_batch=a.batch, tokens=str(a.tokens), tokenizer=a.tokenizer)
     assert a.batch % (world * a.accum) == 0
     micro = a.batch // (world * a.accum)
     a.out.mkdir(parents=True, exist_ok=True)
     if main_rank:
-        (a.out / 'config.json').write_text(json.dumps(cfg, indent=2) + '\n')
+        (a.out / 'config.json').write_text(json.dumps(dict(cfg, world=world, per_rank=micro, accum=a.accum), indent=2) + '\n')
         code = a.out / 'code'
         if not code.exists():
             code.mkdir()
@@ -316,7 +318,7 @@ def main():
     opts = nlp.optimizers(model, cfg)
     params = [q for q in model.parameters() if q.requires_grad]
 
-    tr, n_shards = load_tokens('train', cfg['K'])
+    tr, n_shards = load_tokens('train', cfg['K'], cfg['tokens'])
     tokens_gpu = torch.from_numpy(tr['tokens'].astype(np.int32)).cuda()        # N, 5, K
     ds = Windows(tr['key'], tr['start_row'], cfg['img_size'])
     sampler = WindowSampler(tr['key'], rank, world, micro * a.accum, a.seed)
@@ -325,11 +327,11 @@ def main():
     loader = torch.utils.data.DataLoader(ds, batch_size=micro, sampler=sampler, drop_last=True,
                                          num_workers=a.workers, pin_memory=True, persistent_workers=True,
                                          prefetch_factor=4, multiprocessing_context='spawn')
-    vf = TOKENS / f'val_frames224_{a.val_windows}.npy'
+    vf = Path(cfg['tokens']) / f'val_frames224_{a.val_windows}.npy'
     val_frames = val_tokens = None
     if vf.exists():
         val_frames = np.load(vf, mmap_mode='r')
-        vt = np.load(TOKENS / f'val_tokens_{a.val_windows}.npy')[:, :, :cfg['K']]
+        vt = np.load(Path(cfg['tokens']) / f'val_tokens_{a.val_windows}.npy')[:, :, :cfg['K']]
         share = np.array_split(np.arange(len(vt)), world)[rank]
         val_frames, val_tokens = val_frames[share[0]:share[-1] + 1], vt[share]
     if main_rank:

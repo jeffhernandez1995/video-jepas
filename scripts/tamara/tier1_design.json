@@ -1,0 +1,357 @@
+{
+ "seed": 20261203,
+ "best_start_seed": 20261203000,
+ "cost": 0.0,
+ "arms": [
+  {
+   "arm": 1,
+   "target": "h1-2-4",
+   "guard": "Pool",
+   "loss": "EMA-Bins",
+   "gate": "change",
+   "teacher": "stop-grad",
+   "straight": "off"
+  },
+  {
+   "arm": 2,
+   "target": "h1-2-4",
+   "guard": "XClip",
+   "loss": "EMA-MSE",
+   "gate": "none",
+   "teacher": "EMA",
+   "straight": "off"
+  },
+  {
+   "arm": 3,
+   "target": "h1-2-4",
+   "guard": "Frame",
+   "loss": "EMA-Bins",
+   "gate": "none",
+   "teacher": "EMA",
+   "straight": "on"
+  },
+  {
+   "arm": 4,
+   "target": "h1-2-4",
+   "guard": "Clip",
+   "loss": "EMA-MSE",
+   "gate": "none",
+   "teacher": "EMA",
+   "straight": "on"
+  },
+  {
+   "arm": 5,
+   "target": "h1-2-4",
+   "guard": "Tube",
+   "loss": "EMA-MSE",
+   "gate": "change",
+   "teacher": "stop-grad",
+   "straight": "off"
+  },
+  {
+   "arm": 6,
+   "target": "h1-2-4",
+   "guard": "Split",
+   "loss": "EMA-Bins",
+   "gate": "change",
+   "teacher": "stop-grad",
+   "straight": "on"
+  },
+  {
+   "arm": 7,
+   "target": "h1-2-4-8",
+   "guard": "Pool",
+   "loss": "EMA-MSE",
+   "gate": "none",
+   "teacher": "stop-grad",
+   "straight": "on"
+  },
+  {
+   "arm": 8,
+   "target": "h1-2-4-8",
+   "guard": "XClip",
+   "loss": "EMA-Bins",
+   "gate": "change",
+   "teacher": "EMA",
+   "straight": "off"
+  },
+  {
+   "arm": 9,
+   "target": "h1-2-4-8",
+   "guard": "Frame",
+   "loss": "EMA-Bins",
+   "gate": "change",
+   "teacher": "EMA",
+   "straight": "on"
+  },
+  {
+   "arm": 10,
+   "target": "h1-2-4-8",
+   "guard": "Clip",
+   "loss": "EMA-MSE",
+   "gate": "change",
+   "teacher": "EMA",
+   "straight": "off"
+  },
+  {
+   "arm": 11,
+   "target": "h1-2-4-8",
+   "guard": "Tube",
+   "loss": "EMA-Bins",
+   "gate": "none",
+   "teacher": "stop-grad",
+   "straight": "off"
+  },
+  {
+   "arm": 12,
+   "target": "h1-2-4-8",
+   "guard": "Split",
+   "loss": "EMA-MSE",
+   "gate": "none",
+   "teacher": "stop-grad",
+   "straight": "on"
+  },
+  {
+   "arm": 13,
+   "target": "next-clip",
+   "guard": "Pool",
+   "loss": "EMA-Bins",
+   "gate": "none",
+   "teacher": "EMA",
+   "straight": "off"
+  },
+  {
+   "arm": 14,
+   "target": "next-clip",
+   "guard": "XClip",
+   "loss": "EMA-Bins",
+   "gate": "none",
+   "teacher": "stop-grad",
+   "straight": "on"
+  },
+  {
+   "arm": 15,
+   "target": "next-clip",
+   "guard": "Frame",
+   "loss": "EMA-MSE",
+   "gate": "change",
+   "teacher": "stop-grad",
+   "straight": "off"
+  },
+  {
+   "arm": 16,
+   "target": "next-clip",
+   "guard": "Clip",
+   "loss": "EMA-Bins",
+   "gate": "change",
+   "teacher": "stop-grad",
+   "straight": "on"
+  },
+  {
+   "arm": 17,
+   "target": "next-clip",
+   "guard": "Tube",
+   "loss": "EMA-MSE",
+   "gate": "change",
+   "teacher": "EMA",
+   "straight": "on"
+  },
+  {
+   "arm": 18,
+   "target": "next-clip",
+   "guard": "Split",
+   "loss": "EMA-MSE",
+   "gate": "none",
+   "teacher": "EMA",
+   "straight": "off"
+  },
+  {
+   "arm": 19,
+   "target": "h1-2-4+next-clip",
+   "guard": "Pool",
+   "loss": "EMA-MSE",
+   "gate": "change",
+   "teacher": "EMA",
+   "straight": "on"
+  },
+  {
+   "arm": 20,
+   "target": "h1-2-4+next-clip",
+   "guard": "XClip",
+   "loss": "EMA-MSE",
+   "gate": "change",
+   "teacher": "stop-grad",
+   "straight": "on"
+  },
+  {
+   "arm": 21,
+   "target": "h1-2-4+next-clip",
+   "guard": "Frame",
+   "loss": "EMA-MSE",
+   "gate": "none",
+   "teacher": "stop-grad",
+   "straight": "off"
+  },
+  {
+   "arm": 22,
+   "target": "h1-2-4+next-clip",
+   "guard": "Clip",
+   "loss": "EMA-Bins",
+   "gate": "none",
+   "teacher": "stop-grad",
+   "straight": "off"
+  },
+  {
+   "arm": 23,
+   "target": "h1-2-4+next-clip",
+   "guard": "Tube",
+   "loss": "EMA-Bins",
+   "gate": "none",
+   "teacher": "EMA",
+   "straight": "on"
+  },
+  {
+   "arm": 24,
+   "target": "h1-2-4+next-clip",
+   "guard": "Split",
+   "loss": "EMA-Bins",
+   "gate": "change",
+   "teacher": "EMA",
+   "straight": "off"
+  }
+ ],
+ "balance": {
+  "per_guard": {
+   "loss": [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2
+   ],
+   "gate": [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2
+   ],
+   "teacher": [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2
+   ],
+   "straight": [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2
+   ]
+  },
+  "per_target": {
+   "loss": [
+    3,
+    3,
+    3,
+    3
+   ],
+   "gate": [
+    3,
+    3,
+    3,
+    3
+   ],
+   "teacher": [
+    3,
+    3,
+    3,
+    3
+   ],
+   "straight": [
+    3,
+    3,
+    3,
+    3
+   ]
+  },
+  "pairwise": {
+   "loss x gate": [
+    6,
+    6,
+    6,
+    6
+   ],
+   "loss x teacher": [
+    6,
+    6,
+    6,
+    6
+   ],
+   "loss x straight": [
+    6,
+    6,
+    6,
+    6
+   ],
+   "gate x teacher": [
+    6,
+    6,
+    6,
+    6
+   ],
+   "gate x straight": [
+    6,
+    6,
+    6,
+    6
+   ],
+   "teacher x straight": [
+    6,
+    6,
+    6,
+    6
+   ]
+  },
+  "threeway_max_dev": 0,
+  "pairwise_worst_dev_from_6": 0
+ },
+ "factors": {
+  "loss": [
+   "EMA-MSE",
+   "EMA-Bins"
+  ],
+  "gate": [
+   "none",
+   "change"
+  ],
+  "teacher": [
+   "EMA",
+   "stop-grad"
+  ],
+  "straight": [
+   "off",
+   "on"
+  ]
+ },
+ "targets": [
+  "h1-2-4",
+  "h1-2-4-8",
+  "next-clip",
+  "h1-2-4+next-clip"
+ ],
+ "guards": [
+  "Pool",
+  "XClip",
+  "Frame",
+  "Clip",
+  "Tube",
+  "Split"
+ ]
+}

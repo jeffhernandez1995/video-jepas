@@ -50,11 +50,51 @@ class GlobalCrop:
         return self.t(sample['frame'])              # T,C,H,W uint8, same crop for every frame
 
 
+class ShiftClipDataset(VJEPAClipDataset):
+    """cfg['target_shift'] > 0: the student's 16-frame clip A and the teacher's clip B, which starts
+    `shift` stored rows later (the adjacent clip for shift = span), read together as one 2 x 16-frame
+    sample so one crop covers both (the first num_frames frames are A, the rest B). The same episodes
+    as VJEPAClipDataset (length >= one clip span): A starts uniformly in [0, length - shift - span];
+    an episode shorter than shift + span puts A at its first row and B on its last span rows, so the
+    lag is length - span rows there (logged at start: `shift_short_frac`)."""
+    def __init__(self, path, num_frames, frame_stride, shift, transform):
+        super().__init__(path, num_frames=num_frames, frame_stride=frame_stride, clips_per_video=1,
+                         random_crop=True, transform=transform)
+        self.shift = shift
+        self.short_frac = float((self._ep_len < shift + self.span).mean())
+
+    def _clip_rows(self, ep_pos):
+        length = int(self._ep_len[ep_pos])
+        need = self.shift + self.span
+        if length >= need:
+            a = int(torch.randint(0, length - need + 1, (1,)).item())
+            b = a + self.shift
+        else:
+            a, b = 0, length - self.span
+        return np.concatenate([self._frame_offsets + a, self._frame_offsets + b]) + int(self._ep_off[ep_pos])
+
+
+class ClipSeeded(torch.utils.data.Dataset):
+    """nlp config clip_seeding: index by (epoch, clip); the clip's torch draws (temporal start, crop) come
+    from a generator seeded by (seed, epoch, clip), so they do not depend on worker, rank or world size.
+    Returns (clip, tensor([epoch, clip])); the keys seed the clip's tube mask (nlp.Student.encode)."""
+    def __init__(self, ds, seed):
+        self.ds, self.seed = ds, seed
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, key):
+        epoch, i = key
+        torch.manual_seed(((self.seed * 1_000_003 + epoch) * 10_000_019 + i) % (2 ** 63))
+        return self.ds[i], torch.tensor([epoch, i])
+
+
 class EpochSampler(torch.utils.data.Sampler):
     """Seeded permutation per epoch, cut to whole global batches, sharded by rank,
     and resumable at a batch offset inside the epoch."""
-    def __init__(self, n, rank, world, per_rank, seed):
-        self.n, self.rank, self.world, self.per_rank, self.seed = n, rank, world, per_rank, seed
+    def __init__(self, n, rank, world, per_rank, seed, keys=False):
+        self.n, self.rank, self.world, self.per_rank, self.seed, self.keys = n, rank, world, per_rank, seed, keys
         self.steps = n // (world * per_rank)
         self.epoch, self.skip = 0, 0
 
@@ -65,6 +105,8 @@ class EpochSampler(torch.utils.data.Sampler):
         g = torch.Generator().manual_seed(self.seed * 100003 + self.epoch)
         perm = torch.randperm(self.n, generator=g)[:self.steps * self.world * self.per_rank]
         perm = perm.view(self.steps, self.world, self.per_rank)[self.skip:, self.rank]
+        if self.keys:
+            return iter([(self.epoch, i) for i in perm.flatten().tolist()])
         return iter(perm.flatten().tolist())
 
     def __len__(self):
@@ -101,6 +143,15 @@ def main():
     p.add_argument('--no-wandb', action='store_true')
     p.add_argument('--no-flex', action='store_true', help='dense-mask SDPA instead of flex-attention (same math)')
     p.add_argument('--set', nargs='*', default=[], help='config overrides key=json')
+    p.add_argument('--compile', action='store_true', help='torch.compile every transformer block (student, '
+                   'predictor, teacher); same math, state_dict keys unchanged')
+    p.add_argument('--fused-adamw', action='store_true', help='fused AdamW kernels (Muon unchanged)')
+    p.add_argument('--stop-epoch', type=int, default=0, help='stop cleanly after this epoch (checkpoint_last.pt and '
+                   'the milestone written, no training_finished.json): a rung of a longer schedule, resumable exactly')
+    p.add_argument('--loader-only', type=int, default=0, help='speed work: read N batches with no model step, '
+                   'print clips/s (after 5 warm-up batches) and exit')
+    p.add_argument('--profile', type=Path, default=None, help='smoke runs: torch.profiler over steps 11-20, '
+                   'tables written to this path (rank 0)')
     a = p.parse_args()
 
     dist.init_process_group('nccl')
@@ -118,10 +169,18 @@ def main():
             return v
     over = {k: _value(v) for k, v in (s.split('=', 1) for s in a.set)}
     if a.gamma_file:
-        a.gamma = json.loads(a.gamma_file.read_text())['gamma']
+        cal_in = json.loads(a.gamma_file.read_text())
+        a.gamma = cal_in['gamma']
+        if cal_in.get('straight_weight') and over.get('straight') == 'on':   # straightening term
+            over.setdefault('straight_weight', cal_in['straight_weight'])
+        if cal_in.get('gamma_frame'):                # two-term SIGReg row variants (nlp.config guard_rows)
+            assert over.get('guard_rows', 'pooled') == cal_in.get('guard_rows'), 'calibrated for other guard rows'
+            over.setdefault('gamma_frame', cal_in['gamma_frame'])
     assert not a.calibrate_steps or a.gamma == 0, 'calibration is an unregularized run'
+    assert not (a.calibrate_steps and over.get('pred_weight', 1.0) == 0), 'guard-only (pred_weight 0): give --gamma'
 
     cfg = nlp.config(a.size, a.arm, epochs=a.epochs, global_batch=a.batch, gamma=a.gamma, **over)
+    guard_only = nlp.opt(cfg, 'pred_weight') == 0
     per_rank = a.batch // (world * a.accum)
     assert per_rank * world * a.accum == a.batch, 'global batch must divide world x accum'
     micro = per_rank
@@ -135,7 +194,9 @@ def main():
     teacher = nlp.build_encoder(cfg).cuda()
     teacher.load_state_dict(student.encoder.state_dict())
     teacher.requires_grad_(False).eval()
-    opts = nlp.optimizers(student, cfg)
+    if a.compile:
+        nlp.compile_blocks(student, teacher)
+    opts = nlp.optimizers(student, cfg, fused=a.fused_adamw)
 
     crop = GlobalCrop(cfg['img_size'], cfg['crop_scale'])
     mix = None
@@ -150,10 +211,21 @@ def main():
         mix = dict(name=resolved['name'], sources=ds.describe())
         if main_rank:
             print('mix', json.dumps(mix), flush=True)
+    elif cfg['target_shift']:
+        ds = ShiftClipDataset(a.data, cfg['num_frames'], cfg['frame_stride'], cfg['target_shift'] * cfg['frame_stride'], crop)
+        sampler = EpochSampler(len(ds), rank, world, per_rank * a.accum, a.seed, keys=nlp.opt(cfg, 'clip_seeding'))
+        if main_rank:
+            print(f"target shift {cfg['target_shift']} frames ({ds.shift} stored rows): "
+                  f"shift_short_frac {ds.short_frac:.4f} of {len(ds)} episodes", flush=True)
     else:
         ds = VJEPAClipDataset(a.data, num_frames=cfg['num_frames'], frame_stride=cfg['frame_stride'],
                               clips_per_video=1, random_crop=True, transform=crop)
-        sampler = EpochSampler(len(ds), rank, world, per_rank * a.accum, a.seed)
+        sampler = EpochSampler(len(ds), rank, world, per_rank * a.accum, a.seed, keys=nlp.opt(cfg, 'clip_seeding'))
+    assert not (cfg['target_shift'] and a.mix), 'shifted targets read a single store'
+    assert not (nlp.opt(cfg, 'clip_seeding') and a.mix), 'clip_seeding: single-store datasets only'
+    if nlp.opt(cfg, 'clip_seeding'):
+        ds = ClipSeeded(ds, a.seed)
+        student.clip_seed = a.seed
     steps_per_epoch = sampler.steps
     total_steps = cfg['epochs'] * steps_per_epoch
     cpus = len(os.sched_getaffinity(0))
@@ -161,6 +233,19 @@ def main():
     loader = torch.utils.data.DataLoader(
         ds, batch_size=micro, sampler=sampler, drop_last=True, num_workers=workers, pin_memory=True,
         persistent_workers=True, prefetch_factor=4, multiprocessing_context='spawn')
+
+    if a.loader_only:
+        sampler.set_epoch(0, 0)
+        it = iter(loader)
+        for i in range(a.loader_only + 5):
+            x = next(it)
+            if i == 4:
+                t_lo = time.time()
+        dt = time.time() - t_lo
+        print(json.dumps(dict(loader_only=a.loader_only, workers=workers, per_rank=micro, world=world,
+                              clips_per_s_rank=a.loader_only * micro / dt, shape=list(x.shape))), flush=True)
+        dist.destroy_process_group()
+        return
 
     epoch, step, skip = 0, 0, 0
     last = a.out / 'checkpoint_last.pt'
@@ -179,7 +264,13 @@ def main():
         a.out.mkdir(parents=True, exist_ok=True)
         (a.out / 'config.json').write_text(json.dumps(dict(config=cfg, args={k: str(v) for k, v in vars(a).items()},
                                                            world=world, per_rank=per_rank, clips=len(ds),
-                                                           steps_per_epoch=steps_per_epoch, mix=mix), indent=2) + '\n')
+                                                           steps_per_epoch=steps_per_epoch, mix=mix,
+                                                           notes=(['guard-only (pred_weight 0): no predictor or teacher '
+                                                                   'targets; gamma sets only the overall scale, and with '
+                                                                   'gamma 1 the gradient is clipped (clip_grad) on every step, '
+                                                                   'i.e. normalized-gradient training; grad_norm (pre-clip) and '
+                                                                   'clipped (fraction of steps) are logged'] if guard_only else []),
+                                                           shift_short_frac=getattr(ds, 'short_frac', None)), indent=2) + '\n')
         for f in ('scripts/natural/nlp.py', 'scripts/natural/train_nlp.py', 'scripts/natural/mix_data.py'):
             dest = a.out / 'code' / f
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -222,25 +313,51 @@ def main():
     start = time.time()
     stopping = False
     batch_in_epoch = skip
+    prof = None
+    if a.profile:
+        prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA])
     while epoch < cfg['epochs'] and not stopping:
         sampler.set_epoch(epoch, skip)
         batch_in_epoch = skip
         skip = 0
         it = iter(loader)
         for _ in range(len(sampler) // (micro * a.accum)):
+            if prof is not None and step == 10:
+                torch.cuda.synchronize(); prof.start(); t_prof = time.time()
             lr = nlp.learning_rate(cfg, step, steps_per_epoch)
             nlp.set_lr(opts, cfg, lr)
             t0 = time.time()
             for i in range(a.accum):
                 x = next(it)
+                keys = None
+                if nlp.opt(cfg, 'clip_seeding'):
+                    x, keys = x
                 if i == 0:
                     wait += time.time() - t0
                 x = nlp.normalize_video(x.cuda(non_blocking=True))
-                z = nlp.teacher_features(teacher, x, per_frame=cfg['target_view'] == 'frame')
-                if i == 0 and ((step + 1) % 20 == 0 or step == 0 or a.smoke_steps):   # a step that logs
+                z_next = None
+                tnet = teacher if nlp.opt(cfg, 'ema_mode') == 'ema' else student.encoder   # 'off': own weights
+                if cfg['target_shift']:          # student clip A, teacher clip B (ShiftClipDataset)
+                    x, xt = x[:, :, :cfg['num_frames']], x[:, :, cfg['num_frames']:]
+                else:
+                    xt = x
+                logs_now = i == 0 and ((step + 1) % 20 == 0 or step == 0 or a.smoke_steps)
+                z = None
+                with torch.no_grad():
+                    # own-clip horizons plus the next clip, or a pure next-clip target with the change gate (which
+                    # needs the own clip's features as the change base): z = own clip, z_next = shifted clip
+                    if not guard_only and (nlp.combined_next_clip(cfg) or
+                                           (cfg['target_shift'] and nlp.opt(cfg, 'gate') != 'none')):
+                        z_next = nlp.teacher_features(tnet, xt)
+                        xt = x
+                    if not guard_only or logs_now:   # guard-only: teacher features for the logged diagnostics only
+                        z = nlp.teacher_features(tnet, xt, per_frame=cfg['target_view'] == 'frame')
+                del xt
+                if logs_now:   # a step that logs
                     flat = z.reshape(-1, z.shape[-1])
                     feature_erank = nlp.effective_rank(flat[torch.randperm(len(flat), device=flat.device)[:8192]],
                                                        center=True)
+                    spread = nlp.batch_spread(z)        # global batch: is variation between clips or within?
                 targets = None
                 if cfg['arm'] == 'A':
                     targets, diag = nlp.site_targets(student.cluster, z[:, student.first_target:],
@@ -248,7 +365,7 @@ def main():
                     usage += diag['usage']
                     meter['target_entropy'] = meter.get('target_entropy', 0.0) + float(diag['target_entropy']) / a.accum
                 if a.calibrate_steps and step + 1 == a.calibrate_steps:
-                    cal = nlp.calibrate_gamma(student, x, z, targets, scale=a.calibrate_scale)
+                    cal = nlp.calibrate_gamma(student, x, z, targets, scale=a.calibrate_scale, z_next=z_next, keys=keys)
                     if main_rank:
                         cal.update(step=step + 1, size=a.size, global_batch=a.batch, world=world)
                         (a.out / 'calibration.json').write_text(json.dumps(cal, indent=2) + '\n')
@@ -258,20 +375,29 @@ def main():
                     return
                 ctx = ddp.no_sync() if i < a.accum - 1 else torch.enable_grad()
                 with ctx, torch.autocast('cuda', dtype=torch.bfloat16):
-                    loss, parts = ddp(x, z, targets)
+                    loss, parts = ddp(x, z, targets, z_next, keys)
                     (loss / a.accum).backward()
                 for k, v in parts.items():
                     meter[k] = meter.get(k, 0.0) + float(v) / a.accum
-                del x, z, targets
-            grad = torch.nn.utils.clip_grad_norm_(params, cfg['clip_grad'])
+                del x, z, targets, z_next
+            grad = torch.nn.utils.clip_grad_norm_(params, cfg['clip_grad'])   # returns the pre-clip norm
+            meter['clipped'] = meter.get('clipped', 0.0) + float(grad > cfg['clip_grad'])
             if not torch.isfinite(grad):
                 raise FloatingPointError(f'non-finite gradient at step {step}')
             for o in opts:
                 o.step()
                 o.zero_grad(set_to_none=True)
-            momentum = nlp.teacher_momentum(cfg, (step + 1) / total_steps)
+            momentum = nlp.teacher_momentum(cfg, (step + 1) / total_steps) if nlp.opt(cfg, 'ema_mode') == 'ema' else 0.0
             nlp.update_teacher(teacher, student.encoder, momentum)
             step += 1
+            if prof is not None and step == 20:
+                torch.cuda.synchronize(); prof.stop()
+                if main_rank:
+                    ka = prof.key_averages()
+                    a.profile.write_text(f'10 steps, {time.time() - t_prof:.3f} s wall\n\n'
+                                         + ka.table(sort_by='self_cuda_time_total', row_limit=40) + '\n\n'
+                                         + ka.table(sort_by='self_cpu_time_total', row_limit=40) + '\n')
+                prof = None
             batch_in_epoch += 1
             window += 1
             meter['grad_norm'] = meter.get('grad_norm', 0.0) + float(grad)
@@ -285,6 +411,7 @@ def main():
                            clips_per_s=window * a.batch / dt, data_wait_frac=wait / dt,
                            peak_mem_gib=torch.cuda.max_memory_allocated() / 2 ** 30)
                 row['feature_erank'] = feature_erank     # rank 0's batch; the spectrum is not all-reduced
+                row.update(spread)                       # global batch (nlp.batch_spread)
                 if usage is not None:
                     row['prototype_erank'] = nlp.effective_rank(
                         torch.nn.functional.normalize(student.cluster.weight, dim=-1), center=False)
@@ -317,6 +444,11 @@ def main():
                 save(a.out / f'checkpoint_epoch{epoch:03d}.pt', full=False)
                 print(f'milestone epoch {epoch} saved', flush=True)
         dist.barrier()
+        if a.stop_epoch and epoch >= a.stop_epoch and not stopping:
+            stopping = True
+            if main_rank:
+                (a.out / f'stopped_epoch{epoch:03d}.json').write_text(json.dumps(dict(epoch=epoch, step=step)) + '\n')
+                print(f'stop epoch {epoch} reached: stopped cleanly (resumable)', flush=True)
 
     if main_rank:
         if a.smoke_steps:

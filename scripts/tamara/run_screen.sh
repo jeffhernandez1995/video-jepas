@@ -22,7 +22,7 @@ ARM=${ARM:-B}
 NG=$(echo "$DEVICES" | tr , '\n' | wc -l)
 export CUDA_VISIBLE_DEVICES=$DEVICES LD_LIBRARY_PATH=$E/lib OMP_NUM_THREADS=2 PYTHONUNBUFFERED=1 PATH=$E/bin:$PATH
 export WANDB_DIR=/scratch/CLUSTER_USER/wandb LE_VJEPA_INDEX_CACHE=/scratch/CLUSTER_USER/cache/lance_index
-cd "$HOME/video_crw"
+cd "${CODE:-$HOME/video_crw}"   # CODE: a code snapshot, so later edits to the tree never reach the run
 mkdir -p "$OUT" "$WANDB_DIR"
 [ -f "$OUT/training_finished.json" ] && { echo "already finished: $OUT"; exit 0; }
 case "$SPEC" in *.lance) DATA="--data $SPEC" ;; *) DATA="--mix $SPEC" ;; esac
